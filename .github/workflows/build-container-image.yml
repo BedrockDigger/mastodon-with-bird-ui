@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Mastodon release tag (e.g. v4.3.1). If omitted, latest stable release is automatically resolved.'
+        description: 'Mastodon release tag (e.g. v5.0.0). If omitted, latest stable release is automatically resolved.'
         required: false
         type: string
       force_rebuild:
@@ -44,22 +44,15 @@ permissions:
   packages: write
 
 jobs:
-  # Step 1: Resolve and validate the target Mastodon release, and check if already built
-  resolve-release:
+  # Resolve target Mastodon release, verify upstream image readiness, and build/push multi-arch overlay
+  build-and-push:
     runs-on: ubuntu-26.04
-    outputs:
-      tag: ${{ steps.resolve.outputs.tag }}
-      commit: ${{ steps.resolve.outputs.commit }}
-      image_name: ${{ steps.resolve.outputs.image_name }}
-      is_latest_stable: ${{ steps.resolve.outputs.is_latest_stable }}
-      should_build: ${{ steps.check-image.outputs.should_build }}
     steps:
       - name: Resolve target Mastodon release tag
         id: resolve
         run: |
           set -euo pipefail
 
-          # Fetch upstream stable release tags once
           echo "Fetching upstream Mastodon release tags..."
           TAG_LIST=$(git ls-remote --tags --refs https://github.com/mastodon/mastodon.git \
             | grep -o 'refs/tags/v.*' \
@@ -99,31 +92,47 @@ jobs:
 
           repo_image="ghcr.io/${{ github.repository }}"
           IMAGE_NAME="${repo_image,,}"
+          UPSTREAM_IMAGE="ghcr.io/mastodon/mastodon:${TARGET_TAG}"
 
           echo "Selected release tag: $TARGET_TAG"
           echo "Commit SHA: $COMMIT_SHA"
           echo "Image name: $IMAGE_NAME"
+          echo "Upstream image: $UPSTREAM_IMAGE"
           echo "Is latest stable: $IS_LATEST"
 
           echo "tag=$TARGET_TAG" >> "$GITHUB_OUTPUT"
           echo "commit=$COMMIT_SHA" >> "$GITHUB_OUTPUT"
           echo "image_name=$IMAGE_NAME" >> "$GITHUB_OUTPUT"
+          echo "upstream_image=$UPSTREAM_IMAGE" >> "$GITHUB_OUTPUT"
           echo "is_latest_stable=$IS_LATEST" >> "$GITHUB_OUTPUT"
 
-      - name: Log in to GitHub Container registry
-        uses: docker/login-action@v3
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
           password: ${{ secrets.CR_PAT || secrets.GITHUB_TOKEN }}
 
-      # Check if this release image is already built and published in GHCR
-      - name: Check if image tag already exists in GHCR
+      - name: Check upstream availability and GHCR image
         id: check-image
         run: |
+          set -euo pipefail
+
           TARGET_TAG="${{ steps.resolve.outputs.tag }}"
-          FORCE_REBUILD="${{ github.event.inputs.force_rebuild || 'false' }}"
           IMAGE_NAME="${{ steps.resolve.outputs.image_name }}"
+          UPSTREAM_IMAGE="${{ steps.resolve.outputs.upstream_image }}"
+          FORCE_REBUILD="${{ github.event.inputs.force_rebuild || 'false' }}"
+
+          echo "Checking upstream image availability: $UPSTREAM_IMAGE..."
+          if ! docker buildx imagetools inspect "$UPSTREAM_IMAGE" >/dev/null 2>&1; then
+            if [ "${{ github.event_name }}" = "schedule" ]; then
+              echo "::notice::Upstream image $UPSTREAM_IMAGE is not published yet; skipping until next scheduled run."
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::error::Upstream image $UPSTREAM_IMAGE not found in GHCR."
+            exit 1
+          fi
 
           if [ "$FORCE_REBUILD" = "true" ]; then
             echo "Force rebuild requested. Proceeding with build."
@@ -133,7 +142,6 @@ jobs:
 
           echo "Checking if $IMAGE_NAME:$TARGET_TAG already exists in GHCR..."
           if docker buildx imagetools inspect "$IMAGE_NAME:$TARGET_TAG" >/dev/null 2>&1; then
-            # If this is the latest stable release, also ensure :latest is present in GHCR
             if [ "${{ steps.resolve.outputs.is_latest_stable }}" = "true" ] && ! docker buildx imagetools inspect "$IMAGE_NAME:latest" >/dev/null 2>&1; then
               echo "Release $TARGET_TAG exists, but :latest is missing! Starting build to tag :latest."
               echo "should_build=true" >> "$GITHUB_OUTPUT"
@@ -146,170 +154,81 @@ jobs:
             echo "should_build=true" >> "$GITHUB_OUTPUT"
           fi
 
-  # Step 2: Build amd64 and arm64 container images separately across native runners
-  build-image:
-    needs: resolve-release
-    if: needs.resolve-release.outputs.should_build == 'true'
-    runs-on: ubuntu-${{ matrix.RUNNER_VERSION }}${{ matrix.SUFFIX }}
-    env:
-      IMAGE_NAME: ${{ needs.resolve-release.outputs.image_name }}
-    strategy:
-      fail-fast: false
-      matrix:
-        platform:
-          - linux/amd64
-          - linux/arm64
-        include:
-          - platform: linux/amd64
-            # renovate: datasource=github-runners depName=ubuntu
-            RUNNER_VERSION: '26.04'
-            SUFFIX: ''
-          - platform: linux/arm64
-            # renovate: datasource=github-runners depName=ubuntu
-            RUNNER_VERSION: '26.04'
-            SUFFIX: '-arm'
-
-    steps:
-      - name: Prepare environment
+      - name: Resolve upstream Node image
+        id: upstream-env
+        if: steps.check-image.outputs.should_build == 'true'
         run: |
-          platform="${{ matrix.platform }}"
-          echo "PLATFORM_PAIR=${platform//\//-}" >> $GITHUB_ENV
+          set -euo pipefail
 
-      # Checkout our repository to access the extended install script
+          TARGET_TAG="${{ steps.resolve.outputs.tag }}"
+          DOCKERFILE_CONTENT=$(curl -fsSL "https://raw.githubusercontent.com/mastodon/mastodon/${TARGET_TAG}/Dockerfile" || true)
+
+          NODE_MAJOR=$(printf '%s\n' "$DOCKERFILE_CONTENT" | sed -n 's/^ARG NODE_MAJOR_VERSION="\([^"]*\)".*/\1/p' | head -n 1)
+          DEBIAN_VER=$(printf '%s\n' "$DOCKERFILE_CONTENT" | sed -n 's/^ARG DEBIAN_VERSION="\([^"]*\)".*/\1/p' | head -n 1)
+
+          NODE_MAJOR="${NODE_MAJOR:-26}"
+          DEBIAN_VER="${DEBIAN_VER:-trixie}"
+          NODE_IMAGE="docker.io/node:${NODE_MAJOR}-${DEBIAN_VER}-slim"
+
+          echo "Resolved upstream Node base image: $NODE_IMAGE"
+          echo "node_image=$NODE_IMAGE" >> "$GITHUB_OUTPUT"
+
       - name: Checkout mastodon-with-bird-ui
-        uses: actions/checkout@v4
-        with:
-          path: mastodon-with-bird-ui
+        if: steps.check-image.outputs.should_build == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      # Checkout upstream Mastodon at the resolved release tag
-      - name: Checkout Mastodon (${{ needs.resolve-release.outputs.tag }})
-        uses: actions/checkout@v4
-        with:
-          repository: mastodon/mastodon
-          ref: ${{ needs.resolve-release.outputs.tag }}
-          path: mastodon
-
-      # Checkout upstream Mastodon Bird UI repository
       - name: Checkout mastodon-bird-ui
-        uses: actions/checkout@v4
+        if: steps.check-image.outputs.should_build == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: ronilaukkarinen/mastodon-bird-ui
           ref: ${{ github.event.inputs.bird_ui_ref || 'main' }}
           path: mastodon-bird-ui
 
-      # Integrate Bird UI into Mastodon using our extended script with full locale support
-      - name: Integrate Mastodon Bird UI
-        run: |
-          EXTRA_FLAGS=""
-          if [ "${{ github.event.inputs.set_default || 'true' }}" = "true" ]; then
-            EXTRA_FLAGS="$EXTRA_FLAGS --default"
-          else
-            EXTRA_FLAGS="$EXTRA_FLAGS --no-default"
-          fi
-
-          if [ "${{ github.event.inputs.include_variations || 'true' }}" = "true" ]; then
-            EXTRA_FLAGS="$EXTRA_FLAGS --variations"
-          fi
-
-          bash mastodon-with-bird-ui/scripts/install-to-mastodon.sh \
-            --path "$GITHUB_WORKSPACE/mastodon" \
-            --bird-ui-path "$GITHUB_WORKSPACE/mastodon-bird-ui" \
-            $EXTRA_FLAGS
-
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to the GitHub Container registry
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.repository_owner }}
-          password: ${{ secrets.CR_PAT || secrets.GITHUB_TOKEN }}
-
-      # Build image for the specific platform and push by digest
-      - name: Build and push by digest
-        id: build
-        uses: docker/build-push-action@v6
-        with:
-          context: mastodon
-          file: mastodon/Dockerfile
-          build-args: |
-            SOURCE_COMMIT=${{ needs.resolve-release.outputs.commit }}
-          labels: |
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.description=Mastodon with pre-integrated Bird UI
-            org.opencontainers.image.version=${{ needs.resolve-release.outputs.tag }}
-            org.opencontainers.image.revision=${{ needs.resolve-release.outputs.commit }}
-          platforms: ${{ matrix.platform }}
-          provenance: false
-          push: true
-          cache-from: type=gha,scope=build-${{ env.PLATFORM_PAIR }}
-          cache-to: type=gha,mode=max,scope=build-${{ env.PLATFORM_PAIR }}
-          outputs: type=image,"name=${{ env.IMAGE_NAME }}",push-by-digest=true,name-canonical=true,push=true
-
-      - name: Export digest
-        run: |
-          mkdir -p "${{ runner.temp }}/digests"
-          digest="${{ steps.build.outputs.digest }}"
-          touch "${{ runner.temp }}/digests/${digest#sha256:}"
-
-      - name: Upload digest
-        uses: actions/upload-artifact@v4
-        with:
-          name: digests-${{ env.PLATFORM_PAIR }}
-          path: ${{ runner.temp }}/digests/*
-          if-no-files-found: error
-          retention-days: 1
-
-  # Step 3: Download digests and merge into multi-arch manifest list
-  merge-images:
-    runs-on: ubuntu-26.04
-    needs:
-      - resolve-release
-      - build-image
-    if: needs.resolve-release.outputs.should_build == 'true'
-    env:
-      IMAGE_NAME: ${{ needs.resolve-release.outputs.image_name }}
-
-    steps:
-      - name: Download digests
-        uses: actions/download-artifact@v4
-        with:
-          path: ${{ runner.temp }}/digests
-          pattern: digests-*
-          merge-multiple: true
-
-      - name: Log in to the GitHub Container registry
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.repository_owner }}
-          password: ${{ secrets.CR_PAT || secrets.GITHUB_TOKEN }}
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        if: steps.check-image.outputs.should_build == 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - name: Docker metadata
         id: meta
-        uses: docker/metadata-action@v5
+        if: steps.check-image.outputs.should_build == 'true'
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
-          images: ${{ env.IMAGE_NAME }}
+          images: ${{ steps.resolve.outputs.image_name }}
           flavor: |
             latest=false
           tags: |
-            type=raw,value=${{ needs.resolve-release.outputs.tag }}
-            type=raw,value=latest,enable=${{ needs.resolve-release.outputs.is_latest_stable }}
+            type=raw,value=${{ steps.resolve.outputs.tag }}
+            type=raw,value=latest,enable=${{ steps.resolve.outputs.is_latest_stable }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.description=Mastodon with pre-integrated Bird UI
+            org.opencontainers.image.version=${{ steps.resolve.outputs.tag }}
+            org.opencontainers.image.revision=${{ steps.resolve.outputs.commit }}
 
-      - name: Create manifest list and push
-        working-directory: ${{ runner.temp }}/digests
-        run: |
-          docker buildx imagetools create $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
-            --annotation "index:org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
-            --annotation "index:org.opencontainers.image.description=Mastodon with pre-integrated Bird UI" \
-            --annotation "index:org.opencontainers.image.version=${{ needs.resolve-release.outputs.tag }}" \
-            --annotation "index:org.opencontainers.image.revision=${{ needs.resolve-release.outputs.commit }}" \
-            $(printf "${IMAGE_NAME}@sha256:%s " *)
+      - name: Build and push multi-arch image
+        if: steps.check-image.outputs.should_build == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64,linux/arm64
+          provenance: false
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: |
+            index:org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            index:org.opencontainers.image.description=Mastodon with pre-integrated Bird UI
+            index:org.opencontainers.image.version=${{ steps.resolve.outputs.tag }}
+            index:org.opencontainers.image.revision=${{ steps.resolve.outputs.commit }}
+          build-args: |
+            MASTODON_IMAGE=${{ steps.resolve.outputs.upstream_image }}
+            NODE_IMAGE=${{ steps.upstream-env.outputs.node_image }}
+            SET_DEFAULT=${{ format('{0}', inputs.set_default) != 'false' }}
+            INCLUDE_VARIATIONS=${{ format('{0}', inputs.include_variations) != 'false' }}
 
-      - name: Inspect image
+      - name: Inspect published image
+        if: steps.check-image.outputs.should_build == 'true'
         run: |
-          docker buildx imagetools inspect "${IMAGE_NAME}:${{ needs.resolve-release.outputs.tag }}"
+          docker buildx imagetools inspect "${{ steps.resolve.outputs.image_name }}:${{ steps.resolve.outputs.tag }}"

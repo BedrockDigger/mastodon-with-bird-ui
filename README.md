@@ -25,12 +25,12 @@ This repository is independent of both upstream `mastodon/mastodon` and `ronilau
 ## Features
 
 - **Automated Scheduled Polling:** No external webhooks, third-party relays, or serverless forwarders required.
-- **Smart Idempotency (Duplicate Prevention):** Queries GHCR before building; skips build if the image tag already exists, finishing in ~10 seconds.
-- **Native Multi-Architecture Distributed Build:** Builds `linux/amd64` and `linux/arm64` in parallel using native runners (`ubuntu-26.04` and `ubuntu-26.04-arm`) without slow QEMU emulation.
-- **Complete 106-Language Locale Support:** Extends `scripts/install-to-mastodon.sh` with native translations for Bird UI Accessible and Accessible Plus variations across **all 106 base languages** supported by Mastodon.
+- **Smart Idempotency & Upstream Readiness Guard:** Queries GHCR for both upstream `ghcr.io/mastodon/mastodon:<tag>` readiness and existing published tags; skips cleanly without wasting runner minutes.
+- **Single-Runner Multi-Arch Overlay Build:** Layers directly on top of official `ghcr.io/mastodon/mastodon:<tag>` images, compiling assets once and publishing native `linux/amd64` and `linux/arm64` manifests in ~1–2 minutes without QEMU or rebuilding FFmpeg/libvips/gems from scratch.
+- **Upstream Script Delegation + Complete 106-Language Locale Support:** Runs upstream `ronilaukkarinen/mastodon-bird-ui`'s `scripts/install-to-mastodon.sh` for SCSS and Mastodon 5 `themes.yml` structure, then runs [`scripts/localize-themes.sh`](scripts/localize-themes.sh) to provide native translations across **all 106 base languages** supported by Mastodon.
 - **Native Brand Name Preservation:** Automatically preserves localized names for original Mastodon (e.g., `ماستدون` in Arabic, `ماستودون` in Persian, `מסטودון` in Hebrew) when Bird UI is set as the default theme.
 - **Dual Registry Authentication:** Supports both `GITHUB_TOKEN` and personal access tokens (`CR_PAT`) with automatic OCI repository linking (`org.opencontainers.image.source`).
-- **Production Asset Precompilation:** Precompiles all assets directly during Docker multi-stage build.
+- **Supply-Chain Hardened CI:** Uses SHA-pinned Node.js 24-native GitHub Actions.
 
 ---
 
@@ -40,10 +40,12 @@ This repository is independent of both upstream `mastodon/mastodon` and `ronilau
 mastodon-with-bird-ui/
 ├── .github/
 │   └── workflows/
-│       └── build-container-image.yml  # Distributed multi-arch build & merge workflow
+│       └── build-container-image.yml  # Single-runner multi-arch overlay build & push workflow
 ├── scripts/
-│   └── install-to-mastodon.sh         # Idempotent install script with 106-language locale support
+│   └── localize-themes.sh             # Idempotent 106-language locale enrichment script
+├── .dockerignore                      # Excludes git/CI/docs from Docker build context
 ├── .gitignore                         # Standard git ignore rules
+├── Dockerfile                         # Thin multi-arch overlay on ghcr.io/mastodon/mastodon
 └── README.md                          # Full setup and architecture documentation
 ```
 
@@ -82,12 +84,12 @@ schedule:
 
 ## Locale Support & Localization Architecture
 
-Upstream `mastodon-bird-ui` only provided localized entries for Finnish (`fi.yml`) and defaulted all other languages to English. 
+Upstream `mastodon-bird-ui` only provides localized entries for English (`en.yml`) and Finnish (`fi.yml`). 
 
-The enhanced installer [`scripts/install-to-mastodon.sh`](file:///Users/estel/projects/mastodon-with-bird-ui/scripts/install-to-mastodon.sh) extends support to **all 106 base languages** supported by Mastodon (filtering out gem-specific files like `activerecord.*`, `devise.*`, `doorkeeper.*`, and `simple_form.*`).
+After upstream's `install-to-mastodon.sh` installs the SCSS modules and configures `config/themes.yml`, [`scripts/localize-themes.sh`](scripts/localize-themes.sh) extends locale support to **all 106 base languages** supported by Mastodon (filtering out gem-specific files like `activerecord.*`, `devise.*`, `doorkeeper.*`, and `simple_form.*`).
 
 ### 1. Standard Digital Accessibility Terminology
-Mapped native terms for `mastodon-bird-ui-accessible` and `mastodon-bird-ui-accessible-plus`:
+Mapped native terms for `mastodon-bird-ui-accessible` and `mastodon-bird-ui-accessible-plus` (while preserving upstream's existing `en.yml` and `fi.yml` labels):
 - **German (`de`):** `Barrierefrei` / `Barrierefrei Plus`
 - **French (`fr`, `fr-CA`):** `Accessible` / `Accessible Plus`
 - **Spanish (`es`, `es-AR`, `es-MX`):** `Accesible` / `Accesible Plus`
@@ -106,7 +108,7 @@ Mapped native terms for `mastodon-bird-ui-accessible` and `mastodon-bird-ui-acce
 - *(...and all other supported languages, falling back safely to English for any future newly added locale).*
 
 ### 2. Upstream Brand Name Preservation
-When setting Bird UI as the server default (`default: styles/mastodon-bird-ui-auto.scss`), the stock Mastodon theme is moved to `mastodon-dark`. Rather than hardcoding `"Mastodon"`, the script dynamically reads the existing native value under `themes.default` (e.g. `ماستدون` in Arabic, `ماستودون` in Persian, `מסטودון` in Hebrew).
+When setting Bird UI as the server default (`default.path: styles/mastodon-bird-ui-auto.scss`), the stock Mastodon theme is moved to `mastodon-dark`. Rather than hardcoding `"Mastodon"`, `localize-themes.sh` dynamically reads the existing native value under `themes.default` (e.g. `ماستدون` in Arabic, `ماستودون` in Persian, `מסטودון` in Hebrew).
 
 ---
 
@@ -137,33 +139,21 @@ If your account or organization permissions restrict `GITHUB_TOKEN` from creatin
 
 ## How the Build Works
 
-The build replicates the distributed multi-runner pattern from upstream Mastodon (`mastodon/.github/workflows/build-container-image.yml`):
+Instead of compiling FFmpeg, libvips, and Ruby gems from scratch on every release, the workflow uses a fast **single-runner multi-arch overlay build** on top of the official upstream Mastodon container images (`ghcr.io/mastodon/mastodon:<tag>`):
 
-1. **`resolve-release` Job:**
-   - Detects the target tag (or queries upstream Mastodon for the latest stable tag).
-   - Validates that the tag is a stable release (`^v[0-9]+\.[0-9]+(\.[0-9]+)?$`, rejecting `-rc`, `-beta`, and `-alpha`).
-   - Determines whether the release is the latest stable Mastodon release to apply the `:latest` tag.
-   - Logs into GHCR and queries `docker buildx imagetools inspect`. If the tag already exists (and `force_rebuild` is false), it skips the build.
+1. **Release Resolution & Readiness Guard (`build-and-push` preflight):**
+   - Resolves the target tag (or queries upstream Mastodon for the latest stable tag matching `^v[0-9]+\.[0-9]+(\.[0-9]+)?$`).
+   - Logs into GHCR and verifies that `ghcr.io/mastodon/mastodon:<tag>` is published (skipping cleanly on scheduled runs if upstream CI has not finished publishing yet).
+   - Inspects `ghcr.io/<owner>/<repo>:<tag>` (and `:latest` when applicable). If already present and `force_rebuild` is false, exits cleanly in ~6 seconds without checking out repositories or starting Buildx.
 
-2. **`build-image` Matrix Job (Runs only when a new release is detected):**
-   - Runs in parallel on:
-     - `ubuntu-26.04` for `linux/amd64`
-     - `ubuntu-26.04-arm` for `linux/arm64`
-   - Clones upstream Mastodon at the resolved release tag.
-   - Clones `ronilaukkarinen/mastodon-bird-ui`.
-   - Runs `scripts/install-to-mastodon.sh` with full locale support to inject Bird UI SCSS into `app/javascript/styles/mastodon-bird-ui/`, update `config/themes.yml`, and update `config/locales/*.yml`.
-   - Adds OCI source annotations (`org.opencontainers.image.source=https://github.com/<owner>/mastodon-with-bird-ui`).
-   - Builds Mastodon's official `Dockerfile` with Docker Buildx. Rails assets are precompiled during the multi-stage build.
-   - Pushes each architecture image to GHCR by **digest**.
-   - Uploads digests as workflow artifacts.
+2. **Asset Precompilation (`precompiler` stage on `$BUILDPLATFORM`):**
+   - Resolves `NODE_MAJOR_VERSION` and `DEBIAN_VERSION` from upstream Mastodon's `Dockerfile`.
+   - Checks out this repository and `ronilaukkarinen/mastodon-bird-ui` (`bird_ui_ref`, default `main`).
+   - Inside `ghcr.io/mastodon/mastodon:<tag>`, runs upstream `mastodon-bird-ui/scripts/install-to-mastodon.sh` followed by [`scripts/localize-themes.sh`](scripts/localize-themes.sh), validates `config/themes.yml` and all `config/locales/*.yml` files with Ruby's YAML parser, installs Node dependencies via Yarn, and runs `bundle exec rails assets:precompile`.
 
-3. **`merge-images` Job:**
-   - Downloads digests from both runners.
-   - Assembles the multi-architecture manifest list using `docker buildx imagetools create`.
-   - Tags the unified image cleanly with:
-     - `ghcr.io/<owner>/<repo>:vX.Y.Z` (e.g. `:v4.7.5`)
-     - `ghcr.io/<owner>/<repo>:latest` (when building the latest stable release)
-   - Inspects the pushed multi-arch manifest.
+3. **Multi-Arch Image Assembly (`linux/amd64` & `linux/arm64`):**
+   - Copies only the updated `app/javascript/styles`, `config/themes.yml`, `config/locales`, `public/packs`, and `public/assets` from `precompiler` into `FROM ghcr.io/mastodon/mastodon:<tag>` with zero target-platform `RUN` steps (requiring no QEMU emulation).
+   - Pushes the unified multi-arch manifest list directly to GHCR tagged with `:vX.Y.Z` (e.g., `:v5.0.0`) and `:latest` (for the latest stable release), along with OCI labels and index annotations, and verifies with `docker buildx imagetools inspect`.
 
 ---
 
@@ -213,7 +203,7 @@ docker compose up -d
 
 ## Troubleshooting & Bug Fixes Reference
 
-During development and CI testing, three key edge cases were identified and permanently resolved in `scripts/install-to-mastodon.sh`:
+During development and CI testing, three key edge cases were identified and permanently resolved in [`scripts/localize-themes.sh`](scripts/localize-themes.sh):
 
 1. **`gawk` Regex Escape Warning:**
    - *Issue:* Ubuntu's GNU `awk` warned on regex bracket escapes: `warning: regexp escape sequence \" is not a known regexp operator`.
